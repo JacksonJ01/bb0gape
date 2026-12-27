@@ -1,443 +1,203 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import type { Session } from "@supabase/supabase-js";
 import { QUESTION_CATEGORIES } from "./data/questions";
+import { questionId, supabase } from "./lib/supabaseClient";
 
-const STORAGE_KEY = "bb0gape.answers.v1";
-type SaveState = "idle" | "saving" | "saved" | "error";
+type Answer = { questionId: string; userId: string; answer: string; updatedAt: string };
+type Access = "loading" | "allowed" | "denied" | "error";
 
 export default function Home() {
-  const [selectedCategory, setSelectedCategory] = useState(
-    QUESTION_CATEGORIES[0].name,
+  const [session, setSession] = useState<Session | null>(null);
+  const [ready, setReady] = useState(false);
+  const [access, setAccess] = useState<Access>("loading");
+  const [accessOwner, setAccessOwner] = useState<string | null>(null);
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [authBusy, setAuthBusy] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [categoryIndex, setCategoryIndex] = useState(0);
+  const [questionIndex, setQuestionIndex] = useState(0);
+  const [rows, setRows] = useState<Answer[]>([]);
+  const [draft, setDraft] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [saveMessage, setSaveMessage] = useState("");
+  const userId = session?.user.id;
+  const category = QUESTION_CATEGORIES[categoryIndex];
+  const question = category.questions[questionIndex];
+  const id = questionId(category.name, questionIndex, question);
+  const ownAnswer = rows.find((row) => row.questionId === id && row.userId === userId);
+  const partnerAnswer = rows.find((row) => row.questionId === id && row.userId !== userId);
+  const ownByQuestion = useMemo(
+    () => new Map(rows.filter((row) => row.userId === userId).map((row) => [row.questionId, row.answer])),
+    [rows, userId],
   );
-  const [answers, setAnswers] = useState<Record<string, string>>({});
-  const [saveState, setSaveState] = useState<SaveState>("idle");
-  const [isHydrated, setIsHydrated] = useState(false);
-  const [selectedQuestionIndex, setSelectedQuestionIndex] = useState(0);
-  const [answerDraft, setAnswerDraft] = useState("");
-  const [submitState, setSubmitState] = useState<"idle" | "submitted">("idle");
-
-  const currentCategory = useMemo(
-    () =>
-      QUESTION_CATEGORIES.find((category) => category.name === selectedCategory) ??
-      QUESTION_CATEGORIES[0],
-    [selectedCategory],
-  );
-
-  const answeredCount = useMemo(
-    () =>
-      currentCategory.questions.filter((question, index) => {
-        const key = getQuestionKey(currentCategory.name, index, question);
-        return Boolean(answers[key]?.trim());
-      }).length,
-    [answers, currentCategory],
-  );
-
-  const selectedQuestion = currentCategory.questions[selectedQuestionIndex] ?? "";
-  const selectedQuestionKey = getQuestionKey(
-    currentCategory.name,
-    selectedQuestionIndex,
-    selectedQuestion,
-  );
+  const count = category.questions.filter((item, index) => ownByQuestion.has(questionId(category.name, index, item))).length;
 
   useEffect(() => {
-    try {
-      const storedAnswers = localStorage.getItem(STORAGE_KEY);
-      if (storedAnswers) {
-        const parsedAnswers = JSON.parse(storedAnswers) as Record<string, string>;
-        if (parsedAnswers && typeof parsedAnswers === "object") {
-          setAnswers(parsedAnswers);
-        }
-      }
-    } catch {
-      setSaveState("error");
-    } finally {
-      setIsHydrated(true);
-    }
+    if (!supabase) return;
+    const client = supabase;
+    const { data: subscription } = client.auth.onAuthStateChange((_event, next) => {
+      setSession(next);
+      setReady(true);
+    });
+    return () => subscription.subscription.unsubscribe();
   }, []);
 
   useEffect(() => {
-    if (!isHydrated) {
-      return;
+    if (!supabase || !userId) return;
+    const client = supabase;
+    const owner = userId;
+    let cancelled = false;
+    async function load() {
+      const { data: allowed, error: accessError } = await client.from("bbQuestions").select("id").limit(1);
+      if (cancelled) return;
+      if (accessError) { setAccessOwner(owner); setAccess("error"); return; }
+      if (!allowed?.length) { setAccessOwner(owner); setAccess("denied"); return; }
+      const { data, error } = await client.from("bbAnswers").select("questionId,userId,answer,updatedAt");
+      if (cancelled) return;
+      if (error) { setAccessOwner(owner); setAccess("error"); return; }
+      setRows(data as Answer[]);
+      setDraft("");
+      setSaveMessage("");
+      setAccessOwner(owner);
+      setAccess("allowed");
     }
+    void load();
+    return () => { cancelled = true; };
+  }, [userId]);
 
-    setSaveState("saving");
+  async function authenticate(createAccount: boolean) {
+    if (!supabase || authBusy) return;
+    setAuthBusy(true);
+    setNotice("");
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(answers));
-      setSaveState("saved");
+      const credentials = { email: email.trim(), password };
+      const response = createAccount
+        ? await supabase.auth.signUp({ ...credentials, options: { emailRedirectTo: window.location.origin + "/" } })
+        : await supabase.auth.signInWithPassword(credentials);
+      if (response.error) {
+        setNotice(createAccount ? "Could not create your account. Check your email and password or try signing in." : "Sign-in failed. Check your credentials and try again.");
+      } else {
+        setPassword("");
+        if (createAccount && !response.data.session) setNotice("Check your email if confirmation is required, then sign in here.");
+      }
     } catch {
-      setSaveState("error");
+      setNotice("Connection failed. Please try again.");
+    } finally {
+      setAuthBusy(false);
     }
-  }, [answers, isHydrated]);
+  }
 
-  useEffect(() => {
-    setSelectedQuestionIndex(0);
-    setSubmitState("idle");
-  }, [selectedCategory]);
+  async function signOut() {
+    if (!supabase || saving) return;
+    const { error } = await supabase.auth.signOut();
+    if (error) { setNotice("Couldn't sign out. Please retry."); return; }
+    setSession(null); setAccessOwner(null); setAccess("loading"); setRows([]); setDraft(""); setSaveMessage("");
+    setNotice("");
+  }
 
-  useEffect(() => {
-    setAnswerDraft(answers[selectedQuestionKey] ?? "");
-    setSubmitState("idle");
-  }, [answers, selectedQuestionKey]);
+  function selectQuestion(nextCategory: number, nextQuestion: number) {
+    const target = QUESTION_CATEGORIES[nextCategory];
+    const targetId = questionId(target.name, nextQuestion, target.questions[nextQuestion]);
+    setCategoryIndex(nextCategory);
+    setQuestionIndex(nextQuestion);
+    setDraft(ownByQuestion.get(targetId) ?? "");
+    setSaveMessage("");
+  }
 
-  const handleSubmitAnswer = (event: React.FormEvent<HTMLFormElement>) => {
+  async function refreshAnswers() {
+    if (!supabase || !userId || access !== "allowed" || accessOwner !== userId || saving) return;
+    const { data, error } = await supabase.from("bbAnswers").select("questionId,userId,answer,updatedAt");
+    if (error) { setSaveMessage("Couldn't refresh; your draft is unchanged."); return; }
+    setRows(data as Answer[]);
+    setSaveMessage("Refreshed shared answers.");
+  }
+
+  async function submitAnswer(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!selectedQuestion) {
-      return;
+    if (!supabase || !userId || access !== "allowed" || accessOwner !== userId || saving || !draft.trim()) return;
+    const text = draft.trim();
+    setSaving(true); setSaveMessage("Saving…");
+    try {
+      const { data, error } = await supabase.from("bbAnswers").upsert(
+        { questionId: id, userId, answer: text },
+        { onConflict: "questionId,userId" },
+      ).select("questionId,userId,answer,updatedAt").single();
+      if (error || !data) { setSaveMessage("Could not save. Your draft is still here; please retry."); return; }
+      setRows((previous) => [...previous.filter((row) => !(row.questionId === id && row.userId === userId)), data as Answer]);
+      setDraft(text); setSaveMessage("Submitted and shared with your partner.");
+    } catch {
+      setSaveMessage("Connection failed. Your draft is still here.");
+    } finally {
+      setSaving(false);
     }
-
-    setAnswers((previousAnswers) => ({
-      ...previousAnswers,
-      [selectedQuestionKey]: answerDraft,
-    }));
-    setSubmitState("submitted");
-  };
-
-  const clearAnswer = () => {
-    setAnswerDraft("");
-    setAnswers((previousAnswers) => ({
-      ...previousAnswers,
-      [selectedQuestionKey]: "",
-    }));
-    setSubmitState("idle");
-  };
-
-  const saveLabel =
-    saveState === "saving"
-      ? "Saving..."
-      : saveState === "saved"
-        ? "Saved locally"
-        : saveState === "error"
-          ? "Save failed"
-          : "Ready";
+  }
 
   return (
-    <main
-      style={{
-        flex: 1,
-        display: "flex",
-        flexDirection: "column",
-        alignItems: "center",
-        justifyContent: "flex-start",
-        minHeight: "calc(100vh - 64px)",
-        padding: "2rem 1.5rem",
-        textAlign: "center",
-      }}
-    >
-      {/* Hero Card */}
-      <div
-        style={{
-          background: "rgba(255, 255, 255, 0.35)",
-          backdropFilter: "blur(16px)",
-          WebkitBackdropFilter: "blur(16px)",
-          borderRadius: "2rem",
-          border: "1px solid rgba(255, 255, 255, 0.5)",
-          boxShadow: "0 8px 40px rgba(233, 30, 99, 0.18)",
-          padding: "4rem 3rem",
-          maxWidth: "600px",
-          width: "100%",
-        }}
-      >
-        <div style={{ fontSize: "4rem", marginBottom: "1rem" }}>💕</div>
+    <main className="mx-auto w-full max-w-4xl px-5 py-10 text-[#592841]">
+      <header className="mb-8 rounded-3xl border border-rose-100 bg-white/80 px-6 py-10 text-center shadow-lg">
+        <p className="text-4xl" aria-hidden="true">💕</p>
+        <h1 className="mt-3 text-4xl font-bold tracking-tight text-[#842452] sm:text-5xl">Made for You</h1>
+        <p className="mt-4 text-lg">A little space for honest questions, reflection, and growing together.</p>
+      </header>
 
-        <h1
-          style={{
-            fontSize: "clamp(2rem, 5vw, 3.5rem)",
-            fontWeight: 900,
-            color: "#880e4f",
-            lineHeight: 1.15,
-            margin: "0 0 1rem",
-            letterSpacing: "-1px",
-          }}
-        >
-          Made for You
-        </h1>
-
-        <p
-          style={{
-            fontSize: "1.2rem",
-            color: "#ad1457",
-            marginBottom: "2.5rem",
-            lineHeight: 1.6,
-          }}
-        >
-          Answer questions about us and see how well we know each other 🌸
-        </p>
-
-        <a
-          href="#questions"
-          style={{
-            display: "inline-block",
-            background: "linear-gradient(135deg, #e91e63, #c2185b)",
-            color: "#fff",
-            fontWeight: 700,
-            fontSize: "1.05rem",
-            padding: "0.85rem 2.5rem",
-            borderRadius: "9999px",
-            textDecoration: "none",
-            boxShadow: "0 4px 20px rgba(233, 30, 99, 0.4)",
-            transition: "transform 0.15s, box-shadow 0.15s",
-          }}
-          onMouseOver={(e) => {
-            (e.currentTarget as HTMLElement).style.transform = "translateY(-2px)";
-            (e.currentTarget as HTMLElement).style.boxShadow =
-              "0 8px 28px rgba(233, 30, 99, 0.5)";
-          }}
-          onMouseOut={(e) => {
-            (e.currentTarget as HTMLElement).style.transform = "translateY(0)";
-            (e.currentTarget as HTMLElement).style.boxShadow =
-              "0 4px 20px rgba(233, 30, 99, 0.4)";
-          }}
-        >
-          Get Started 💗
-        </a>
-      </div>
-
-      <section
-        id="questions"
-        style={{
-          width: "100%",
-          maxWidth: "1100px",
-          marginTop: "2rem",
-          padding: "1.5rem",
-          borderRadius: "1.5rem",
-          background: "rgba(255, 255, 255, 0.3)",
-          border: "1px solid rgba(255, 255, 255, 0.5)",
-          boxShadow: "0 8px 32px rgba(233, 30, 99, 0.12)",
-          textAlign: "left",
-        }}
-      >
-        <h2
-          style={{
-            margin: 0,
-            marginBottom: "0.5rem",
-            color: "#880e4f",
-            fontSize: "1.75rem",
-          }}
-        >
-          Question Categories
-        </h2>
-        <div
-          style={{
-            display: "flex",
-            flexWrap: "wrap",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: "0.5rem 1rem",
-            marginBottom: "0.75rem",
-          }}
-        >
-          <p style={{ color: "#ad1457", margin: 0 }}>
-            20 categories • pick one and start asking
-          </p>
-          <p style={{ color: "#ad1457", margin: 0, fontWeight: 600 }}>
-            {answeredCount}/{currentCategory.questions.length} answered • {saveLabel}
-          </p>
-        </div>
-
-        <label
-          htmlFor="category"
-          style={{ display: "block", marginBottom: "0.5rem", color: "#880e4f" }}
-        >
-          Select a category
-        </label>
-        <select
-          id="category"
-          value={selectedCategory}
-          onChange={(event) => setSelectedCategory(event.target.value)}
-          style={{
-            width: "100%",
-            maxWidth: "420px",
-            padding: "0.7rem 0.9rem",
-            borderRadius: "0.75rem",
-            border: "1px solid rgba(136, 14, 79, 0.2)",
-            marginBottom: "1rem",
-            color: "#880e4f",
-            background: "rgba(255,255,255,0.9)",
-          }}
-        >
-          {QUESTION_CATEGORIES.map((category) => (
-            <option key={category.name} value={category.name}>
-              {category.name}
-            </option>
-          ))}
-        </select>
-
-        <h3 style={{ color: "#880e4f", marginBottom: "0.75rem" }}>
-          {currentCategory.name}
-        </h3>
-
-        <div style={{ display: "grid", gap: "0.7rem", marginBottom: "1rem" }}>
-          <p style={{ margin: 0, color: "#6a1b4d", fontWeight: 600 }}>
-            1. Pick a category
-          </p>
-          <p style={{ margin: 0, color: "#6a1b4d", fontWeight: 600 }}>
-            2. Browse the questions in that category
-          </p>
-          <p style={{ margin: 0, color: "#6a1b4d", fontWeight: 600 }}>
-            3. Pick one question
-          </p>
-          <p style={{ margin: 0, color: "#6a1b4d", fontWeight: 600 }}>
-            4. Answer and submit
-          </p>
-        </div>
-
-        <label
-          htmlFor="question"
-          style={{ display: "block", marginBottom: "0.5rem", color: "#880e4f" }}
-        >
-          Select a question
-        </label>
-        <select
-          id="question"
-          value={selectedQuestionIndex}
-          onChange={(event) => setSelectedQuestionIndex(Number(event.target.value))}
-          style={{
-            width: "100%",
-            padding: "0.7rem 0.9rem",
-            borderRadius: "0.75rem",
-            border: "1px solid rgba(136, 14, 79, 0.2)",
-            marginBottom: "1rem",
-            color: "#880e4f",
-            background: "rgba(255,255,255,0.9)",
-          }}
-        >
-          {currentCategory.questions.map((question, index) => (
-            <option key={getQuestionKey(currentCategory.name, index, question)} value={index}>
-              {index + 1}. {question}
-            </option>
-          ))}
-        </select>
-
-        <form
-          onSubmit={handleSubmitAnswer}
-          style={{
-            background: "rgba(255, 255, 255, 0.55)",
-            border: "1px solid rgba(233, 30, 99, 0.15)",
-            borderRadius: "1rem",
-            padding: "1rem",
-            boxShadow: "0 4px 16px rgba(233, 30, 99, 0.08)",
-          }}
-        >
-          <p
-            style={{
-              margin: 0,
-              marginBottom: "0.65rem",
-              color: "#6a1b4d",
-              fontWeight: 600,
-              lineHeight: 1.45,
-            }}
-          >
-            {selectedQuestionIndex + 1}. {selectedQuestion}
-          </p>
-
-          <label
-            htmlFor="question-answer"
-            style={{ display: "block", marginBottom: "0.4rem", color: "#880e4f" }}
-          >
-            Your answer
-          </label>
-          <textarea
-            id="question-answer"
-            value={answerDraft}
-            onChange={(event) => {
-              setAnswerDraft(event.target.value);
-              setSubmitState("idle");
-            }}
-            placeholder="Write your answer here..."
-            rows={4}
-            style={{
-              width: "100%",
-              resize: "vertical",
-              borderRadius: "0.8rem",
-              border: "1px solid rgba(136, 14, 79, 0.2)",
-              padding: "0.8rem 0.9rem",
-              fontSize: "0.98rem",
-              lineHeight: 1.45,
-              color: "#5c1845",
-              background: "rgba(255, 255, 255, 0.9)",
-              outlineColor: "#e91e63",
-            }}
-          />
-
-          <div
-            style={{
-              marginTop: "0.55rem",
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              gap: "0.75rem",
-              flexWrap: "wrap",
-            }}
-          >
-            <span style={{ color: "#ad1457", fontSize: "0.85rem" }}>
-              {submitState === "submitted"
-                ? "Submitted"
-                : answerDraft.trim()
-                  ? `${answerDraft.trim().length} characters`
-                  : "Not answered yet"}
-            </span>
-            <div style={{ display: "flex", gap: "0.5rem" }}>
-              <button
-                type="button"
-                onClick={clearAnswer}
-                style={{
-                  border: "1px solid rgba(136, 14, 79, 0.25)",
-                  background: "rgba(255, 255, 255, 0.75)",
-                  color: "#880e4f",
-                  borderRadius: "9999px",
-                  padding: "0.35rem 0.8rem",
-                  cursor: "pointer",
-                  fontWeight: 600,
-                }}
-              >
-                Clear
-              </button>
-              <button
-                type="submit"
-                style={{
-                  border: "1px solid rgba(136, 14, 79, 0.25)",
-                  background: "linear-gradient(135deg, #e91e63, #c2185b)",
-                  color: "#fff",
-                  borderRadius: "9999px",
-                  padding: "0.35rem 0.9rem",
-                  cursor: "pointer",
-                  fontWeight: 700,
-                }}
-              >
-                Submit
-              </button>
-            </div>
+      {!supabase ? <p className="rounded-2xl bg-white p-5" role="status">Shared answers are not configured yet. No answers are uploaded.</p> :
+       !ready ? <p className="rounded-2xl bg-white p-5" role="status">Checking your session…</p> :
+       !session ? (
+        <section className="mx-auto max-w-lg rounded-3xl bg-white p-6 shadow">
+          <h2 className="text-2xl font-bold">Your private journal</h2>
+          <p className="my-3">Sign in separately. Shared submissions are visible only to the two authorized members.</p>
+          <form className="grid gap-3" onSubmit={(event) => { event.preventDefault(); void authenticate(false); }}>
+            <label htmlFor="email">Email</label>
+            <input id="email" type="email" autoComplete="email" value={email} onChange={(event) => setEmail(event.target.value)} required className="rounded-lg border border-rose-300 p-3" />
+            <label htmlFor="password">Password</label>
+            <input id="password" type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} required minLength={8} className="rounded-lg border border-rose-300 p-3" />
+            <button type="submit" disabled={authBusy} className="rounded-full bg-[#842452] px-5 py-3 font-semibold text-white disabled:opacity-50">Sign in</button>
+            <button type="button" disabled={authBusy || !email.includes("@") || password.length < 8} onClick={() => void authenticate(true)} className="rounded-full border border-rose-300 px-5 py-3 font-semibold disabled:opacity-50">Create your account</button>
+            <p aria-live="polite">{notice}</p>
+          </form>
+        </section>
+       ) : (
+        <section id="questions" className="rounded-3xl border border-rose-100 bg-white/90 p-5 shadow sm:p-8">
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+            <h2 className="text-2xl font-bold text-[#842452]">Our questions</h2>
+            <button onClick={() => void signOut()} disabled={saving} className="rounded-full border border-rose-300 px-4 py-2">Sign out</button>
           </div>
-        </form>
-      </section>
-
-      <section
-        id="about"
-        style={{
-          width: "100%",
-          maxWidth: "1100px",
-          marginTop: "1rem",
-          marginBottom: "2rem",
-          padding: "1.5rem",
-          borderRadius: "1.5rem",
-          background: "rgba(255, 255, 255, 0.25)",
-          border: "1px solid rgba(255, 255, 255, 0.45)",
-          color: "#6a1b4d",
-          textAlign: "left",
-        }}
-      >
-        <h2 style={{ marginTop: 0, color: "#880e4f" }}>About</h2>
-        <p style={{ marginBottom: 0, lineHeight: 1.5 }}>
-          Bb0gape is your relationship Q&A space. Pick a category, ask a few questions,
-          and use the answers to grow closer.
-        </p>
-      </section>
+          {accessOwner !== userId || access === "loading" ? <p role="status">Checking your private access…</p> :
+           access === "denied" ? <p role="status">This account has not been authorized for this journal. Use the email designated by the journal owner.</p> :
+           access === "error" ? <p role="alert">The database is unavailable. Reload and try again; nothing has been submitted.</p> :
+          <>
+            <p className="mb-4">{count}/{category.questions.length} answered in this category.</p>
+            <label htmlFor="category">Choose a category</label>
+            <select id="category" value={categoryIndex} disabled={saving} onChange={(event) => selectQuestion(Number(event.target.value), 0)} className="my-2 block w-full rounded-lg border border-rose-300 bg-white p-3">
+              {QUESTION_CATEGORIES.map((item, index) => <option key={item.name} value={index}>{item.name}</option>)}
+            </select>
+            <label htmlFor="question">Choose a question</label>
+            <select id="question" value={questionIndex} disabled={saving} onChange={(event) => selectQuestion(categoryIndex, Number(event.target.value))} className="my-2 block w-full rounded-lg border border-rose-300 bg-white p-3">
+              {category.questions.map((item, index) => <option key={questionId(category.name, index, item)} value={index}>{index + 1}. {item}</option>)}
+            </select>
+            <h3 className="my-5 text-xl font-semibold">{question}</h3>
+            <form onSubmit={submitAnswer} className="grid gap-3 rounded-2xl bg-rose-50 p-5">
+              <label htmlFor="answer">Your private draft</label>
+              <p className="text-sm">Your partner only sees it after you submit. Drafts stay in this session.</p>
+              <textarea id="answer" rows={5} maxLength={10000} value={draft} disabled={saving} onChange={(event) => { setDraft(event.target.value); setSaveMessage(""); }} required placeholder="Write what is on your mind…" className="rounded-lg border border-rose-300 bg-white p-3" />
+              <div className="flex flex-wrap gap-3">
+                <button type="submit" disabled={saving || !draft.trim()} className="rounded-full bg-[#842452] px-5 py-2 font-semibold text-white disabled:opacity-50">{saving ? "Saving…" : "Share answer"}</button>
+                <button type="button" disabled={saving} onClick={() => setDraft(ownAnswer?.answer ?? "")} className="rounded-full border border-rose-300 px-4 py-2">Restore submitted answer</button>
+              </div>
+              <p role="status">{saveMessage}</p>
+            </form>
+            <div className="mt-6 grid gap-4 sm:grid-cols-2">
+              <article className="rounded-2xl border border-rose-200 p-4"><h3 className="font-bold">Your submitted answer</h3><p className="mt-3 whitespace-pre-wrap break-words">{ownAnswer?.answer ?? "Not submitted yet."}</p></article>
+              <article className="rounded-2xl border border-rose-200 p-4"><h3 className="font-bold">Partner’s submitted answer</h3><p className="mt-3 whitespace-pre-wrap break-words">{partnerAnswer?.answer ?? "Not submitted yet."}</p></article>
+            </div>
+            <button type="button" disabled={saving} onClick={() => void refreshAnswers()} className="mt-4 rounded-full border border-rose-300 px-4 py-2">Refresh shared answers</button>
+          </>}
+        </section>
+       )}
+      <footer id="about" className="mt-6 text-center text-sm">Bb0gape • Together, one question at a time.</footer>
     </main>
   );
 }
-
-function getQuestionKey(categoryName: string, questionIndex: number, question: string) {
-  return `${categoryName}::${questionIndex}::${question}`;
-}
-
