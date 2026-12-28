@@ -68,6 +68,26 @@ export default function Home() {
     return () => { cancelled = true; };
   }, [userId]);
 
+  async function signInWithGoogle() {
+    if (!supabase || authBusy) return;
+    setAuthBusy(true);
+    setNotice("");
+    try {
+      const { error } = await supabase.auth.signInWithOAuth({
+        provider: "google",
+        options: {
+          redirectTo: window.location.origin + "/",
+          queryParams: { prompt: "select_account" },
+        },
+      });
+      if (error) setNotice("Google sign-in is unavailable. Please try again.");
+    } catch {
+      setNotice("Connection failed. Please try again.");
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
   async function authenticate(createAccount: boolean) {
     if (!supabase || authBusy) return;
     setAuthBusy(true);
@@ -149,15 +169,20 @@ export default function Home() {
         <section className="mx-auto max-w-lg rounded-3xl bg-white p-6 shadow">
           <h2 className="text-2xl font-bold">Your private journal</h2>
           <p className="my-3">Sign in separately. Shared submissions are visible only to the two authorized members.</p>
-          <form className="grid gap-3" onSubmit={(event) => { event.preventDefault(); void authenticate(false); }}>
-            <label htmlFor="email">Email</label>
-            <input id="email" type="email" autoComplete="email" value={email} onChange={(event) => setEmail(event.target.value)} required className="rounded-lg border border-rose-300 p-3" />
-            <label htmlFor="password">Password</label>
-            <input id="password" type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} required minLength={8} className="rounded-lg border border-rose-300 p-3" />
-            <button type="submit" disabled={authBusy} className="rounded-full bg-[#842452] px-5 py-3 font-semibold text-white disabled:opacity-50">Sign in</button>
-            <button type="button" disabled={authBusy || !email.includes("@") || password.length < 8} onClick={() => void authenticate(true)} className="rounded-full border border-rose-300 px-5 py-3 font-semibold disabled:opacity-50">Create your account</button>
-            <p aria-live="polite">{notice}</p>
-          </form>
+          <button type="button" disabled={authBusy} onClick={() => void signInWithGoogle()} className="w-full rounded-full bg-[#842452] px-5 py-3 font-semibold text-white disabled:opacity-50">Continue with Google</button>
+          <p className="mt-3 text-sm">Choose the Google account authorized for this journal.</p>
+          <details className="mt-5">
+            <summary className="cursor-pointer font-semibold">Other sign-in options</summary>
+            <form className="mt-3 grid gap-3" onSubmit={(event) => { event.preventDefault(); void authenticate(false); }}>
+              <label htmlFor="email">Email</label>
+              <input id="email" type="email" autoComplete="email" value={email} onChange={(event) => setEmail(event.target.value)} required className="rounded-lg border border-rose-300 p-3" />
+              <label htmlFor="password">Password</label>
+              <input id="password" type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} required minLength={8} className="rounded-lg border border-rose-300 p-3" />
+              <button type="submit" disabled={authBusy} className="rounded-full bg-[#842452] px-5 py-3 font-semibold text-white disabled:opacity-50">Sign in</button>
+              <button type="button" disabled={authBusy || !email.includes("@") || password.length < 8} onClick={() => void authenticate(true)} className="rounded-full border border-rose-300 px-5 py-3 font-semibold disabled:opacity-50">Create your account</button>
+            </form>
+          </details>
+          <p className="mt-3" role="status">{notice}</p>
         </section>
        ) : (
         <section id="questions" className="rounded-3xl border border-rose-100 bg-white/90 p-5 shadow sm:p-8">
